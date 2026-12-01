@@ -1,0 +1,10 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+# Made by the program / tests
+*.tmp
+*.tmp.mp4
+clips-*/
+.clean/
+.variants/

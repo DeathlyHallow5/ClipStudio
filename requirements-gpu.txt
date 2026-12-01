@@ -1,0 +1,4 @@
+# CUDA libraries for Whisper on NVIDIA graphics cards (about 1.5 GB).
+# Start.cmd installs them only when an NVIDIA driver is present.
+nvidia-cublas-cu12
+nvidia-cudnn-cu12>=9,<10
