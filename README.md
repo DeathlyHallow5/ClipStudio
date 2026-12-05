@@ -1,4 +1,8 @@
 # ClipStudio для Windows
+
+> **Статус: в разработке.** Монтаж клипов и субтитры по словам уже работают; загрузка по расписанию
+> и остальные функции ещё дорабатываются. *Work in progress: turns long videos into vertical
+> Shorts/TikTok clips (best moments, word-by-word subtitles, scheduled uploads).*
 Распакуй весь архив, открой папку ClipStudio2 и дважды нажми Start.cmd. Нужен Python 3.11, 3.12 или 3.13 x64 с Python Launcher (если установлено несколько, берётся самый старый из них). Если папка .venv скопирована с другого компьютера и не работает, Start.cmd пересоздаст её сам. При первом запуске скрипт создаёт локальное окружение и устанавливает зависимости. Если он установил FFmpeg через winget, закрой окно и снова запусти Start.cmd. Можно положить ffmpeg.exe и ffprobe.exe в папку приложения.
 Для PyCharm открой папку ClipStudio2 и выбери .venv/Scripts/python.exe после установки. Точка входа — app.py.
 
