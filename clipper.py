@@ -3,6 +3,8 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+
+import splitscreen
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
 # Colour looks; "Прогресс-бар" adds a red line at the bottom instead.
 TEMPLATES = {
@@ -24,10 +26,13 @@ def _whole_ranges(points, duration):
     return ranges
 
 
-def _filter(duration, fps, template, subs_path, crop=None):
+def _filter(duration, fps, template, subs_path, crop=None, podcast=None):
     """crop: (scaled width, [(t, x)]) — follow the speaker; x None = the whole
-    picture on a blurred background; crop None — plain centre."""
-    if crop:
+    picture on a blurred background; crop None — plain centre.
+    podcast: a splitscreen.plan, used instead of crop."""
+    if podcast:
+        parts = [splitscreen.graph(podcast)]
+    elif crop:
         scaled, points = crop
         first = next((x for _, x in points if x is not None), (scaled - 1080) // 2)
         # Scale to full height, then move the 1080 px window with timed commands.
@@ -60,8 +65,9 @@ def _filter(duration, fps, template, subs_path, crop=None):
     return graph
 
 
-def make_clip(src, dst, start, duration, fps=30, template="Чистый", subs=None, crop=None, crf=20):
-    vf = _filter(duration, fps, template, subs, crop)
+def make_clip(src, dst, start, duration, fps=30, template="Чистый", subs=None, crop=None, crf=20,
+              podcast=None):
+    vf = _filter(duration, fps, template, subs, crop, podcast)
     src, dst = str(Path(src).resolve()), str(Path(dst).resolve())
     cmd = [
         FFMPEG, "-y", "-ss", f"{start:.3f}", "-i", src, "-t", f"{duration:.3f}",
@@ -73,14 +79,18 @@ def make_clip(src, dst, start, duration, fps=30, template="Чистый", subs=N
     with tempfile.TemporaryDirectory() as work:
         if subs and os.path.isfile(subs):
             shutil.copyfile(subs, Path(work) / ('captions' + Path(subs).suffix))
-        if crop:
+        if crop and not podcast:
             with open(Path(work) / "reframe.cmd", "w", encoding="utf-8") as f:
                 for t, x in crop[1]:
                     if x is not None:  # during "whole picture" shots the window just stays
                         f.write(f"{t:.3f} crop x {x};\n")
-        result = subprocess.run(cmd, cwd=work, capture_output=True, text=True, errors="replace")
+        result = subprocess.run(cmd, cwd=work, capture_output=True, text=True, errors="replace",
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if result.returncode:
             raise RuntimeError(result.stderr[-1800:])
+    if os.path.getsize(dst) < 20000:  # e.g. a start past the end of the video: ffmpeg still "succeeds"
+        os.remove(dst)
+        raise RuntimeError("в этом месте видео нет кадров")
     return dst
 
 

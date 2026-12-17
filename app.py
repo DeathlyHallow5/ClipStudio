@@ -1,3 +1,4 @@
+import copy
 import os
 import sys
 import json
@@ -17,6 +18,8 @@ from PySide6.QtWidgets import (
 FFMPEG_DIR = Path(__file__).resolve().parent
 os.environ["PATH"] = str(FFMPEG_DIR) + os.pathsep + os.environ.get("PATH", "")
 
+import ai
+import campaigns
 import downloader
 import clipper
 import banners
@@ -29,6 +32,7 @@ import publish_queue
 import uploader
 import hashtags
 import reframe
+import splitscreen
 import channel_style
 import notify
 import stats
@@ -40,8 +44,9 @@ DEFAULTS = {"out_dir": str(Path.home() / "Videos" / "ClipStudio"), "theme": them
             "caption_size": 100, "hook_on": False, "hook_seconds": 3, "hook_look": "Белый на чёрном",
             "auto_tags": True, "accounts": [], "groups": [], "upload_group": "", "autoupload": False, "tray": True,
             "telegram": {"on": False, "token": "", "chat_id": "", "chat_name": "", "events": list(notify.EVENTS)},
-            "stats_auto": True, "report_time": "20:00", "report_done": ""}
-FRAMING = {"speaker": "Следить за говорящим", "speaker_crop": "За говорящим, всегда крупно", "center": "По центру"}
+            "stats_auto": True, "report_time": "20:00", "report_done": "", "ai": ai.DEFAULTS}
+FRAMING = {"speaker": "Следить за говорящим", "speaker_crop": "За говорящим, всегда крупно",
+           "podcast": "Подкаст: двое друг над другом", "center": "По центру"}
 # Two sections of the editing page: find the best moments, or cut the whole video.
 MODES = {
     "best": dict(tab="Лучшие моменты", analyze="Найти лучшие моменты", render="Сделать клипы",
@@ -54,20 +59,37 @@ MODES = {
                        "в конце фраз — подходит для разговорных видео, подкастов и интервью."),
 }
 # Segoe MDL2 Assets glyphs (built into Windows 10 and 11)
-ICONS = {"stats": "", "edit": "", "library": "", "upload": "", "settings": ""}
+ICONS = {"stats": "", "campaigns": "", "edit": "", "library": "", "upload": "", "settings": ""}
+
+
+# Pages in the order of the sidebar
+PAGES = {"edit": "Монтаж", "library": "Библиотека", "upload": "Заливка", "stats": "Статистика",
+         "campaigns": "Кампании", "settings": "Настройки"}
 
 
 def load_cfg():
-    try:
-        with open(CONFIG, encoding="utf-8") as f:
-            return {**DEFAULTS, **json.load(f)}
-    except Exception:
-        return dict(DEFAULTS)
+    """Saved settings; the copy of the previous save when the file is damaged."""
+    for path in (CONFIG, CONFIG + ".bak"):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return {**copy.deepcopy(DEFAULTS), **json.load(f)}
+        except (OSError, ValueError, TypeError):
+            continue
+    return copy.deepcopy(DEFAULTS)
 
 
 def save_cfg(cfg):
-    with open(CONFIG, "w", encoding="utf-8") as f:
+    """Written to a new file first: a crash half-way must not lose the channels."""
+    tmp = CONFIG + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            json.load(f)
+        shutil.copyfile(CONFIG, CONFIG + ".bak")  # only a readable file becomes the copy
+    except (OSError, ValueError):
+        pass
+    os.replace(tmp, CONFIG)
 
 
 # ───────────────────────────── background work ─────────────────────────────
@@ -77,23 +99,40 @@ class AnalyzeWorker(QThread):
     progress = Signal(str)
     fail = Signal(str)
 
-    def __init__(self, source, n, length, lead, work, device, mode, context=0):
+    def __init__(self, source, n, length, lead, work, device, mode, context=0, ai_settings=None):
         super().__init__()
+        self.ai_settings = ai_settings
         self.args = (source, n, length, lead, work)
         self.device, self.mode, self.context = device, mode, context
 
     def run(self):
         try:
             clips, track, mode = downloader.analyze(*self.args, self.progress.emit, self.device, self.mode,
-                                                    self.context)
+                                                    self.context, self.ai_settings)
             self.done.emit(clips, self.args[0], track, mode)
         except Exception as exc:
             self.fail.emit(str(exc))
 
 
+class Task(QThread):
+    """One short job (a question to a web service) away from the window."""
+    done = Signal(object)
+    fail = Signal(str)
+
+    def __init__(self, job):
+        super().__init__()
+        self.job = job
+
+    def run(self):
+        try:
+            self.done.emit(self.job())
+        except Exception as exc:
+            self.fail.emit(str(exc) or type(exc).__name__)
+
+
 class RenderWorker(QThread):
     progress = Signal(str, int)
-    done = Signal(list)
+    done = Signal(list, list)  # clips made, problems with the others
     fail = Signal(str)
 
     def __init__(self, jobs, fps, out_dir, banner_path, banner_on, device, keep_clean=False):
@@ -104,7 +143,7 @@ class RenderWorker(QThread):
         self.keep_clean = keep_clean  # some channel has its own look: keep a copy without captions
 
     def run(self):
-        made = []
+        made, problems = [], []
         try:
             Path(self.out_dir).mkdir(parents=True, exist_ok=True)
             session = Path(tempfile.mkdtemp(prefix="clips-", dir=self.out_dir))
@@ -117,8 +156,8 @@ class RenderWorker(QThread):
                 # part: how far into the current clip, 0.0–1.0
                 self.progress.emit(message, int((clip_no - 1 + part) / total * 100))
 
-            for i, job in enumerate(self.jobs, 1):
-                name = f"{job.get('prefix', 'clip')}_{i:02d}.mp4"
+            def make(i, job, name):
+                nonlocal info
                 dst = str(session / name)
                 with tempfile.TemporaryDirectory(dir=session) as tmp:
                     work = Path(tmp)
@@ -127,34 +166,44 @@ class RenderWorker(QThread):
                     if info:
                         step(f"Скачиваю фрагмент {i} из {total}…", i, 0.0)
                         media = work / "source.mkv"
-                        downloader.fetch_range(info, media, start, start + job["duration"])
+                        try:
+                            downloader.fetch_range(info, media, start, start + job["duration"])
+                        except RuntimeError:  # links live a few hours: ask for new ones once
+                            info = downloader.resolve_stream(source)
+                            downloader.fetch_range(info, media, start, start + job["duration"])
                         start = 0
+                    # Framing first: captions move to the seam of a split screen.
+                    crop = podcast = None
+                    framing = job.get("framing")
+                    if framing == "podcast":
+                        step(f"Ищу собеседников в клипе {i} из {total}…", i, 0.1)
+                        podcast = splitscreen.plan(media, start, job["duration"], self.fps)
+                    if framing in ("speaker", "speaker_crop"):
+                        step(f"Ищу, кто говорит, в клипе {i} из {total}…", i, 0.1)
+                        size, plan = reframe.plan(media, start, job["duration"], framing == "speaker")
+                        crop = reframe.crop_positions(size, plan) if size else None
+                    centre = splitscreen.split_times(podcast) if podcast else []
                     # Captions and the hook title go into one styled .ass layer.
                     sub = None
                     style, hook = job.get("caption_style"), job.get("hook")
-                    captions = {"duration": job["duration"], "hook": hook, "cues": []}
+                    captions = {"duration": job["duration"], "hook": hook, "cues": [], "centre": centre}
                     if job.get("subs"):
                         sub = work / "captions.ass"
                         if job["caption_mode"] == "VTT":
                             cues = subtitles.cues(job["subs"], job["start"], job["duration"])
-                            spoken_captions.write_ass_cues(sub, cues, job["duration"], style, hook)
+                            spoken_captions.write_ass_cues(sub, cues, job["duration"], style, hook, centre=centre)
                             captions["cues"] = [list(c) for c in cues]
                         else:
-                            step(f"Готовлю Whisper medium для клипа {i} из {total}…", i, 0.15)
+                            step(f"Готовлю Whisper medium для клипа {i} из {total}…", i, 0.25)
                             caption_model, where = whisper_engine.load("medium", self.device)
-                            step(f"Распознаю слова для клипа {i} из {total} на {where}…", i, 0.2)
+                            step(f"Распознаю слова для клипа {i} из {total} на {where}…", i, 0.3)
                             words = spoken_captions.recognize(caption_model, media, start, job["duration"],
                                                               work, job["caption_language"])
-                            spoken_captions.write_ass(sub, words, job["duration"], style, hook)
+                            spoken_captions.write_ass(sub, words, job["duration"], style, hook, centre=centre)
                             captions["words"] = [list(w) for w in words]
                     elif hook:
                         sub = work / "captions.ass"
                         spoken_captions.write_ass_cues(sub, [], job["duration"], style, hook)
-                    crop = None
-                    if job.get("framing") in ("speaker", "speaker_crop"):
-                        step(f"Ищу, кто говорит, в клипе {i} из {total}…", i, 0.4)
-                        size, plan = reframe.plan(media, start, job["duration"], job["framing"] == "speaker")
-                        crop = reframe.crop_positions(size, plan) if size else None
                     result = work / "clip.mp4"
                     step(f"Рендер {name} ({i} из {total})…", i, 0.5)
                     if self.keep_clean:
@@ -163,11 +212,12 @@ class RenderWorker(QThread):
                         clean = channel_style.clean_path(dst)
                         clean.parent.mkdir(exist_ok=True)
                         clipper.make_clip(media, clean, start, job["duration"], self.fps, job["template"],
-                                          None, crop, crf=17)
+                                          None, crop, crf=17, podcast=podcast)
                         step(f"Субтитры для {name}…", i, 0.75)
                         clipper.burn(clean, result, sub)
                     else:
-                        clipper.make_clip(media, result, start, job["duration"], self.fps, job["template"], sub, crop)
+                        clipper.make_clip(media, result, start, job["duration"], self.fps, job["template"], sub, crop,
+                                          podcast=podcast)
                     if self.banner_on:
                         step(f"Вставляю баннер в {name}…", i, 0.85)
                         ad = work / "final.mp4"
@@ -175,14 +225,25 @@ class RenderWorker(QThread):
                         result = ad
                     os.replace(result, dst)
                 made.append(dst)
-                titles[name] = {"title": job.get("title") or Path(name).stem,
-                                "tags": hashtags.topic_tags(job.get("text", "")) if job.get("auto_tags") else []}
+                titles[name] = {"title": job.get("title") or Path(name).stem, "titles": job.get("titles") or [],
+                                "tags": (job.get("tags") or hashtags.topic_tags(job.get("text", "")))
+                                if job.get("auto_tags") else []}
                 if self.keep_clean:
                     titles[name].update(captions=captions, fps=self.fps,
                                         banner=self.banner_path if self.banner_on else "")
                 library.save_titles(session, titles)
+
+            for i, job in enumerate(self.jobs, 1):
+                name = f"{job.get('prefix', 'clip')}_{i:02d}.mp4"
+                try:
+                    make(i, job, name)
+                except Exception as exc:  # the other clips are still worth making
+                    problems.append(f"{name}: {exc}")
+            if not made:
+                shutil.rmtree(session, ignore_errors=True)
+                raise RuntimeError(problems[0])
             self.progress.emit("Готово", 100)
-            self.done.emit(made)
+            self.done.emit(made, problems)
         except Exception as e:
             self.fail.emit(str(e))
 
@@ -630,12 +691,11 @@ class Main(QMainWindow):
         self.resize(1240, 820)
         self.setMinimumSize(980, 640)
 
+        self._tasks = set()
+        self._campaigns = None
         self.pages = QStackedWidget()
-        self.pages.addWidget(self._page_edit())
-        self.pages.addWidget(self._page_library())
-        self.pages.addWidget(self._page_upload())
-        self.pages.addWidget(self._page_stats())
-        self.pages.addWidget(self._page_settings())
+        for key in PAGES:
+            self.pages.addWidget(getattr(self, f"_page_{key}")())
         body = QWidget()
         row = QHBoxLayout(body)
         row.setContentsMargins(0, 0, 0, 0)
@@ -665,7 +725,7 @@ class Main(QMainWindow):
 
         self._apply_theme(self.cfg["theme"])
         self._draw_preview()
-        self._go(0)
+        self._go("edit")
         self._refresh_library()
         self._refresh_accounts()
         self.queue.reschedule(self.cfg["accounts"])
@@ -687,16 +747,14 @@ class Main(QMainWindow):
         lay.addWidget(self.brand)
         self.nav = QButtonGroup(self)
         self.nav_buttons = []
-        for i, (key, text) in enumerate((("edit", "Монтаж"), ("library", "Библиотека"),
-                                         ("upload", "Заливка"), ("stats", "Статистика"),
-                                         ("settings", "Настройки"))):
+        for i, (key, text) in enumerate(PAGES.items()):
             b = QPushButton("  " + text)
             b.setObjectName("nav")
             b.setCheckable(True)
             b.setCursor(Qt.PointingHandCursor)
             b.setIconSize(QSize(20, 20))
             b.setProperty("glyph", ICONS[key])
-            b.clicked.connect(lambda _=False, n=i: self._go(n))
+            b.clicked.connect(lambda _=False, k=key: self._go(k))
             self.nav.addButton(b, i)
             self.nav_buttons.append(b)
             lay.addWidget(b)
@@ -705,13 +763,25 @@ class Main(QMainWindow):
         lay.addWidget(self.sidebar_note)
         return side
 
-    def _go(self, index):
+    def _go(self, key):
+        index = list(PAGES).index(key)
         self.pages.setCurrentIndex(index)
         self.nav_buttons[index].setChecked(True)
-        if index == 1:
+        if key == "library":
             self._refresh_library()
-        if index == 3:
+        elif key == "stats":
             self._refresh_stats()
+        elif key == "campaigns" and self._campaigns is None:
+            self._load_campaigns()
+
+    def _run_task(self, job, done, fail):
+        """Run a job in the background; the results come back to the window."""
+        task = Task(job)
+        self._tasks.add(task)
+        task.done.connect(done)
+        task.fail.connect(fail)
+        task.finished.connect(lambda: self._tasks.discard(task))
+        task.start()
 
     def _page_edit(self):
         w, root = page("Монтаж", "Вертикальные клипы 1080×1920 из YouTube, Twitch или видео с компьютера.")
@@ -772,7 +842,8 @@ class Main(QMainWindow):
         self.framing.setToolTip("«Следить за говорящим»: вертикальный кадр держится на том, кто говорит, и "
                                 "меняется точно на склейках камеры. Общие планы и кадры без людей показываются "
                                 "целиком на размытом фоне.\n«Всегда крупно»: то же, но общие планы тоже "
-                                "кадрируются.")
+                                "кадрируются.\n«Подкаст»: когда в кадре двое, они показываются друг над "
+                                "другом, субтитры — между ними; один человек — на весь экран.")
         self.framing.currentIndexChanged.connect(lambda: self._set_cfg("framing", self.framing.currentData()))
         self.labels = {}
         for col, (key, text, widget) in enumerate((("count", "Клипов", self.n_clips),
@@ -807,6 +878,22 @@ class Main(QMainWindow):
         extras.addStretch(1)
         lay.addSpacing(4)
         lay.addLayout(extras)
+        ai_row = QHBoxLayout()
+        ai_row.setSpacing(16)
+        self.ai_on = QCheckBox("ИИ выбирает моменты и пишет заголовки")
+        self.ai_on.setToolTip("Модель читает расшифровку и находит законченные истории, споры и сильные фразы. "
+                              "Если сервис не ответит, моменты найдутся обычным способом.\n"
+                              "Сервис и ключ — в «Настройках».")
+        self.ai_on.setChecked(bool(ai.settings(self.cfg)["on"]))
+        self.ai_on.toggled.connect(self._ai_toggled)
+        self.ai_wish = QLineEdit(ai.settings(self.cfg)["wish"])
+        self.ai_wish.setPlaceholderText("Что искать (можно пусто): «истории про деньги», «смешные места»…")
+        self.ai_wish.setMaxLength(300)
+        self.ai_wish.setEnabled(self.ai_on.isChecked())
+        self.ai_wish.editingFinished.connect(lambda: self._set_ai("wish", self.ai_wish.text().strip()))
+        ai_row.addWidget(self.ai_on)
+        ai_row.addWidget(self.ai_wish, 1)
+        lay.addLayout(ai_row)
         root.addWidget(opts)
 
         actions = QHBoxLayout()
@@ -851,7 +938,7 @@ class Main(QMainWindow):
         for signal in (self.url.textChanged, self.n_clips.valueChanged, self.length.valueChanged,
                        self.lead.valueChanged, self.context_spin.valueChanged):
             signal.connect(self._invalidate)
-        self.source_controls = [self.url, btn_file, btn_paste, self.n_clips, self.length, self.lead,
+        self.source_controls = [self.ai_on, self.ai_wish, self.url, btn_file, btn_paste, self.n_clips, self.length, self.lead,
                                 *self.mode_buttons.values()]
         self._mode = None
         self._set_mode(self.cfg["mode"] if self.cfg["mode"] in MODES else "best")
@@ -1054,6 +1141,8 @@ class Main(QMainWindow):
         lay.addLayout(row)
         root.addWidget(box)
 
+        root.addWidget(self._ai_card())
+
         tg = self.cfg["telegram"]
         box, lay = card("Уведомления в Telegram",
                         "1) В Telegram открой @BotFather, команда /newbot — получишь токен бота. "
@@ -1090,6 +1179,195 @@ class Main(QMainWindow):
         root.addWidget(box)
         root.addStretch(1)
         return w
+
+    # ── AI ──
+    def _ai_card(self):
+        box, lay = card("Искусственный интеллект",
+                        "Читает расшифровку, выбирает моменты, пишет заголовки (по 3 варианта — каналы проекта "
+                        "получат разные) и хештеги. Облачному сервису уходит текст расшифровки и название видео; "
+                        "Ollama работает на твоём компьютере, и ничего не отправляется.")
+        s = ai.settings(self.cfg)
+        form = QFormLayout()
+        form.setSpacing(10)
+        self.ai_provider = QComboBox()
+        for key, (name, _, _) in ai.PROVIDERS.items():
+            self.ai_provider.addItem(name, key)
+        self.ai_provider.setCurrentIndex(max(0, self.ai_provider.findData(s["provider"])))
+        self.ai_url = QLineEdit(s["base_url"])
+        self.ai_url.setPlaceholderText("https://…/v1")
+        self.ai_url.editingFinished.connect(lambda: self._set_ai("base_url", self.ai_url.text().strip()))
+        self.ai_url_label = label("Адрес:")
+        self.ai_key = QLineEdit()
+        self.ai_key.setEchoMode(QLineEdit.Password)
+        self.ai_key.editingFinished.connect(self._save_ai_fields)
+        self.ai_get_key = button("Получить ключ", slot=lambda: QDesktopServices.openUrl(
+            QUrl(ai.PROVIDERS[self.ai_provider.currentData()][2])))
+        key_row = QHBoxLayout()
+        key_row.addWidget(self.ai_key, 1)
+        key_row.addWidget(self.ai_get_key)
+        self.ai_model = QComboBox()
+        self.ai_model.setEditable(True)
+        self.ai_model.setInsertPolicy(QComboBox.NoInsert)
+        self.ai_model.lineEdit().setPlaceholderText("нажми «Найти модели»")
+        self.ai_model.lineEdit().editingFinished.connect(self._save_ai_fields)
+        self.ai_model.activated.connect(lambda _: self._save_ai_fields())
+        self.btn_ai_models = button("Найти модели", slot=self._ai_find_models)
+        self.btn_ai_test = button("Проверить", slot=self._ai_test)
+        model_row = QHBoxLayout()
+        model_row.addWidget(self.ai_model, 1)
+        model_row.addWidget(self.btn_ai_models)
+        model_row.addWidget(self.btn_ai_test)
+        self.ai_language = QComboBox()
+        for key, name in ai.LANGUAGES.items():
+            self.ai_language.addItem(name, key)
+        self.ai_language.setCurrentIndex(max(0, self.ai_language.findData(s["language"])))
+        self.ai_language.currentIndexChanged.connect(
+            lambda: self._set_ai("language", self.ai_language.currentData()))
+        self.ai_note = label("", "muted", wrap=True)
+        form.addRow("Сервис:", self.ai_provider)
+        form.addRow(self.ai_url_label, self.ai_url)
+        form.addRow("Ключ:", key_row)
+        form.addRow("Модель:", model_row)
+        form.addRow("Язык заголовков:", self.ai_language)
+        form.addRow(self.ai_note)
+        lay.addLayout(form)
+        self.ai_provider.currentIndexChanged.connect(self._ai_provider_changed)
+        self._show_ai_fields()
+        return box
+
+    def _set_ai(self, key, value):
+        self.cfg["ai"] = {**ai.settings(self.cfg), key: value}
+        save_cfg(self.cfg)
+
+    def _ai_toggled(self, on):
+        self._set_ai("on", on)
+        self.ai_wish.setEnabled(on)
+        self._invalidate()
+
+    def _show_ai_fields(self):
+        """Fill the card with what is saved for the chosen service."""
+        s = ai.settings(self.cfg)
+        custom, needs_key = s["provider"] == "custom", bool(ai.PROVIDERS[s["provider"]][2])
+        self.ai_url.setVisible(custom)
+        self.ai_url_label.setVisible(custom)
+        self.ai_get_key.setVisible(needs_key)
+        self.ai_key.setText(ai.key(s))
+        self.ai_key.setEnabled(needs_key or custom)
+        self.ai_key.setPlaceholderText("ключ хранится только на этом компьютере" if needs_key
+                                       else "если нужен" if custom else "не нужен")
+        self.ai_model.clear()
+        self.ai_model.setEditText(ai.model(s))
+        self.ai_note.setText("Ollama ставится отдельно с ollama.com; модель скачивается командой «ollama pull …»."
+                             if s["provider"] == "ollama" else "")
+
+    def _save_ai_fields(self):
+        s = ai.settings(self.cfg)
+        name = s["provider"]
+        self.cfg["ai"] = {**s, "keys": {**s["keys"], name: self.ai_key.text().strip()},
+                          "models": {**s["models"], name: self.ai_model.currentText().strip()}}
+        save_cfg(self.cfg)
+
+    def _ai_provider_changed(self):
+        # The fields still show the old service: they were saved when they lost the focus.
+        self._set_ai("provider", self.ai_provider.currentData())
+        self._show_ai_fields()
+
+    def _ai_busy(self, text):
+        for b in (self.btn_ai_models, self.btn_ai_test, self.ai_provider):
+            b.setEnabled(not text)
+        if text:
+            self.ai_note.setText(text)
+
+    def _ai_failed(self, message):
+        self._ai_busy("")
+        self.ai_note.setText("✗ " + message)
+
+    def _ai_find_models(self):
+        self._save_ai_fields()
+        s = ai.settings(self.cfg)
+
+        def show(found):
+            self._ai_busy("")
+            current = self.ai_model.currentText().strip()
+            self.ai_model.clear()
+            self.ai_model.addItems(found)
+            if current:
+                self.ai_model.setEditText(current)
+            self._save_ai_fields()
+            self.ai_note.setText(f"Найдено моделей: {len(found)}. Первые в списке подходят лучше." if found else
+                                 "Подходящих моделей не нашлось.")
+        self._ai_busy("Спрашиваю список моделей…")
+        self._run_task(lambda: ai.list_models(s), show, self._ai_failed)
+
+    def _ai_test(self):
+        self._save_ai_fields()
+        s = ai.settings(self.cfg)
+
+        def ok(_):
+            self._ai_busy("")
+            self.ai_note.setText("✓ Работает. Включи «ИИ выбирает моменты» на вкладке «Монтаж».")
+        self._ai_busy("Проверяю, модель думает…")
+        self._run_task(lambda: ai.test(s), ok, self._ai_failed)
+
+    # ── campaigns ──
+    def _page_campaigns(self):
+        w, root = page("Кампании", "Кому нужны нарезки за деньги: бренды и авторы платят за просмотры клипов.")
+        root.addWidget(label(
+            "Список с открытой страницы Content Rewards. Вступление, правила и выплаты — на их сайте. Перед "
+            "началом прочитай условия: часто нужна аудитория из США или Великобритании, свои пометки о рекламе и "
+            "только разрешённые исходники.", "notice", wrap=True))
+        box, lay = card("Открытые кампании", "Двойной щелчок — открыть на сайте. Наведи на название — описание.")
+        row = QHBoxLayout()
+        self.campaign_note = label("", "muted")
+        self.campaign_platform = QComboBox()
+        self.campaign_platform.addItem("YouTube и TikTok", "")
+        self.campaign_platform.addItem("Только YouTube", "YouTube")
+        self.campaign_platform.addItem("Только TikTok", "TikTok")
+        self.campaign_platform.currentIndexChanged.connect(self._show_campaigns)
+        self.btn_campaigns = button("Обновить", "primary", lambda: self._load_campaigns())
+        row.addWidget(self.campaign_note, 1)
+        row.addWidget(self.campaign_platform)
+        row.addWidget(self.btn_campaigns)
+        lay.addLayout(row)
+        self.campaign_table = table(["Кампания", "Кто", "Тема", "За 1000 просмотров", "Осталось", "Площадки",
+                                     "Вступление"], stretch=0)
+        self.campaign_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.campaign_table.setMinimumHeight(420)
+        # the long names would push the title column to nothing
+        self.campaign_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Interactive)
+        self.campaign_table.setColumnWidth(0, 380)
+        self.campaign_table.setWordWrap(False)
+        self.campaign_table.setTextElideMode(Qt.ElideRight)
+        self.campaign_table.itemDoubleClicked.connect(self._open_stats_link)
+        lay.addWidget(self.campaign_table)
+        root.addWidget(box, 1)
+        return w
+
+    def _load_campaigns(self):
+        self.btn_campaigns.setEnabled(False)
+        self.campaign_note.setText("Читаю список…")
+
+        def show(rows):
+            self._campaigns = rows
+            self.btn_campaigns.setEnabled(True)
+            self._show_campaigns()
+
+        def failed(message):
+            self.btn_campaigns.setEnabled(True)
+            self.campaign_note.setText(f"Не получилось: {message}")
+        self._run_task(campaigns.fetch, show, failed)
+
+    def _show_campaigns(self):
+        want = self.campaign_platform.currentData()
+        rows = [c for c in self._campaigns or []
+                if ({want} if want else {"YouTube", "TikTok"}) & set(c["platforms"])]
+        self._fill(self.campaign_table, [
+            ((c["title"], c["brand"], c["category"] or "—",
+              f"${c['rate']:g}" if c["per_view"] else "общий приз", f"${c['left']:,.0f}".replace(",", " "),
+              ", ".join(c["platforms"]), "по заявке" if c["apply"] else "сразу"), c["url"]) for c in rows])
+        for r, c in enumerate(rows):
+            self.campaign_table.item(r, 0).setToolTip(c["about"] or c["title"])
+        self.campaign_note.setText(f"Кампаний: {len(rows)}")
 
     # ── telegram ──
     def _set_tg(self, key, value):
@@ -1208,7 +1486,7 @@ class Main(QMainWindow):
             else:
                 last = f"{stats.short(best['views'])} — {best['title'][:70]}" if best else "—"
             rows.append(((r["account"]["name"] + f" · {publish_queue.PLATFORMS[r['account']['platform']]}",
-                          r["videos"], stats.short(r["views"]), f"+{stats.short(g)}" if g else "—",
+                          r["videos"], stats.short(r["views"]), f"+{stats.short(g)}" if g else "0" if g == 0 else "—",
                           stats.short(r["typical"]), stats.short(r["followers"]), last),
                          best["url"] if best else ""))
         self._fill(self.stats_channels, rows)
@@ -1276,6 +1554,8 @@ class Main(QMainWindow):
             return
         if not self.cfg["stats_auto"] or not any(stats.channel_url(a) for a in self.cfg["accounts"]):
             return
+        if self.stats_worker and self.stats_worker.isRunning():
+            return  # try again on the next tick, or today's report would be lost
         self._set_cfg("report_done", today)
 
         def send():
@@ -1409,7 +1689,7 @@ class Main(QMainWindow):
     def _lock_source(self, locked):
         for widget in self.source_controls:
             widget.setEnabled(not locked)
-        self.nav_buttons[3].setEnabled(not locked)
+        self.nav_buttons[list(PAGES).index("settings")].setEnabled(not locked)
 
     def _pick_file(self):
         path, _ = QFileDialog.getOpenFileName(self, "Выбери видео", "",
@@ -1436,6 +1716,13 @@ class Main(QMainWindow):
         if not url:
             QMessageBox.warning(self, "Нет источника", "Вставь ссылку или выбери файл.")
             return
+        self._set_ai("wish", self.ai_wish.text().strip())
+        ai_settings = ai.settings(self.cfg) if self.ai_on.isChecked() else None
+        if ai_settings and ai.problem(ai_settings):
+            QMessageBox.information(self, "ИИ не настроен", f"Настройки → «Искусственный интеллект»: "
+                                    f"{ai.problem(ai_settings)}. Или сними галочку «ИИ выбирает моменты».")
+            self._go("settings")
+            return
         self.btn_render.setEnabled(False)
         self.btn_analyze.setEnabled(False)
         self.statusBar().showMessage("Анализ…")
@@ -1444,7 +1731,7 @@ class Main(QMainWindow):
         work = Path(tempfile.mkdtemp(dir=self.work.name))
         self.worker = AnalyzeWorker(url, self.n_clips.value(), self.length.value(), self.lead.value(), work,
                                     self.cfg["whisper_device"], self._mode,
-                                    self.context_spin.value() if self._mode == "best" else 0)
+                                    self.context_spin.value() if self._mode == "best" else 0, ai_settings)
         self.worker.progress.connect(self.statusBar().showMessage)
         self.worker.done.connect(self._on_analyzed)
         self.worker.fail.connect(self._on_fail)
@@ -1467,11 +1754,15 @@ class Main(QMainWindow):
         self._subs_path = track
         self._clips = peaks
         self.table.setRowCount(0)
+        by_ai = any("score" in clip for clip in peaks)
+        self.table.setHorizontalHeaderItem(3, QTableWidgetItem("Оценка ИИ" if by_ai else "Контекст"))
         for i, clip in enumerate(peaks):
             self.table.insertRow(i)
             title = QTableWidgetItem(clip["title"])
+            other = clip.get("titles", [])[1:]
             title.setToolTip("\n".join(clip.get("context", []) + [f"▶ {clip['title']}"]) +
-                             "\n\nДвойной щелчок — исправить название.")
+                             ("\n\nДля других каналов проекта:\n" + "\n".join(other) if other else "") +
+                             "\n\nДвойной щелчок — исправить название (тогда оно одно на все каналы).")
             self.table.setItem(i, 0, title)
             for col in (1, 2):
                 cell = QTableWidgetItem()
@@ -1490,6 +1781,11 @@ class Main(QMainWindow):
                 inner.addWidget(box)
                 self.table.setCellWidget(i, 3, holder)
                 holder.setProperty("box", box)
+            elif "score" in clip:
+                score = QTableWidgetItem(f"{clip['score']} из 100")
+                score.setFlags(score.flags() & ~Qt.ItemIsEditable)
+                score.setToolTip(clip.get("reason") or "")
+                self.table.setItem(i, 3, score)
             else:
                 none = QTableWidgetItem("не нужен")
                 none.setFlags(none.flags() & ~Qt.ItemIsEditable)
@@ -1545,6 +1841,9 @@ class Main(QMainWindow):
                 "template": combo.currentText() if combo else "Чистый",
                 "prefix": MODES[self._mode]["prefix"],
                 "title": title,
+                # other wordings for the other channels, unless the user typed their own title
+                "titles": clip.get("titles") if title == clip.get("title") else None,
+                "tags": clip.get("tags"),
                 "text": " ".join(clip.get("context", []) * (start < clip.get("start", start)) + spoken),
                 "auto_tags": self.cfg["auto_tags"],
                 "caption_style": style,
@@ -1572,7 +1871,7 @@ class Main(QMainWindow):
         self._show_progress()
         self.worker.start()
 
-    def _on_rendered(self, made):
+    def _on_rendered(self, made, problems=()):
         self._lock_source(False)
         self.progress_bar.hide()
         self.btn_analyze.setEnabled(True)
@@ -1587,8 +1886,12 @@ class Main(QMainWindow):
             self._log(f"Проект «{group['name']}»: {len(made)} клип(ов) в очереди на {', '.join(queued) or '—'}")
         self._tg("rendered", f"🎬 Готово клипов: {len(made)}" +
                  (f"{chr(10)}Проект «{group['name']}» → {', '.join(queued)}" if queued else ""))
-        self._go(1)
+        self._go("library")
         note = f"\nВ очереди заливки (проект «{group['name']}»): {', '.join(queued)}" if queued else ""
+        if problems:
+            for text in problems:
+                self._log(f"Клип не сделан — {text}")
+            note += f"\n\nНе получилось: {len(problems)}.\n" + "\n".join(p[:300] for p in problems[:3])
         QMessageBox.information(self, "Готово", f"Сделано клипов: {len(made)}.\nПапка: {self.cfg['out_dir']}{note}")
 
     # ── library ──
@@ -1849,17 +2152,18 @@ class Main(QMainWindow):
         """Put clips on the given channels; each clip keeps its topic tags,
         plus the project's tags when it comes from a project."""
         group_tags = hashtags.split_tags(group.get("hashtags")) if group else []
-        for account in accounts:
+        for k, account in enumerate(accounts):
             for clip in clips:
                 meta = library.meta_for(clip)
-                self.queue.add(account, clip, meta["title"], tags=hashtags.combine(meta["tags"], group_tags),
+                titles = meta.get("titles") or [meta["title"]]
+                self.queue.add(account, clip, titles[k % len(titles)], tags=hashtags.combine(meta["tags"], group_tags),
                                group=group["id"] if group else "")
         self._refresh_queue()
 
     def _queue_clips(self, clips):
         if not self.cfg["accounts"]:
             QMessageBox.information(self, "Нет каналов", "Сначала добавь канал во вкладке «Заливка».")
-            self._go(2)
+            self._go("upload")
             return
         dialog = PickAccountsDialog(self, self.cfg["accounts"], self.cfg["groups"], len(clips))
         if not dialog.exec() or not dialog.chosen():
@@ -1869,7 +2173,7 @@ class Main(QMainWindow):
         group = next((g for g in self.cfg["groups"] if set(g["accounts"]) == ids), None)
         self._enqueue(chosen, clips, group)
         self._log(f"В очередь добавлено: {len(clips)} клип(ов) × {len(chosen)} канал(ов).")
-        self._go(2)
+        self._go("upload")
 
     def _queue_files(self):
         files, _ = QFileDialog.getOpenFileNames(self, "Клипы для заливки", self.cfg["out_dir"], "MP4 (*.mp4)")
@@ -2074,6 +2378,11 @@ class Main(QMainWindow):
                 self._quitting = False
                 event.ignore()
                 return
+        # A thread still running while its object is destroyed would crash the program.
+        for thread in [self.stats_worker, getattr(self, "thumb_worker", None), *self._tasks]:
+            if thread and thread.isRunning() and not thread.wait(5000):
+                thread.terminate()
+                thread.wait(1000)
         self.tray.hide()
         self.work.cleanup()
         event.accept()

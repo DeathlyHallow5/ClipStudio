@@ -114,16 +114,23 @@ def _sign_event(f, sign, duration):
         f.write(f'Dialogue: 2,{_stamp(0)},{_stamp(round(duration * 100))},Sign,,0,0,0,,{text}\n')
 
 
+def _centred(a, b, ranges):
+    """Override that puts a line in the middle of the frame during split-screen
+    stretches: there the middle is the seam between the two people."""
+    middle = (a + b) / 200
+    return r'{\an5}' if any(x <= middle < y for x, y in ranges or ()) else ''
+
+
 def _hook_events(f, hook, duration):
     """hook: {'text', 'seconds' (0 = whole clip), 'look'}"""
     if not hook or not hook.get("text", "").strip():
         return
     end = duration if not hook.get("seconds") else min(duration, float(hook["seconds"]))
-    text = ' '.join(hook["text"].replace('\\', '＼').replace('{', '｛').replace('}', '｝').split())
+    text = ' '.join(mask(hook["text"]).replace('\\', '＼').replace('{', '｛').replace('}', '｝').split())
     f.write(f'Dialogue: 1,{_stamp(0)},{_stamp(round(end * 100))},Hook,,0,0,0,,{{\\fad(150,250)}}{text}\n')
 
 
-def write_ass(path, words, duration, style=None, hook=None, sign=None):
+def write_ass(path, words, duration, style=None, hook=None, sign=None, centre=()):
     """Captions by words: a short phrase stays on screen and the word being
     spoken is highlighted. Optionally a hook title at the top."""
     style = style or resolve()
@@ -159,12 +166,13 @@ def write_ass(path, words, duration, style=None, hook=None, sign=None):
         _hook_events(f, hook, duration)
         _sign_event(f, sign, duration)
         for gi, line in enumerate(groups):
+            place = _centred(line[0][0], line[-1][1], centre)  # one place for the whole phrase
             def emit(a, b, active):
                 if a >= b:
                     return
                 content = ' '.join(on + text + r'{\rSpeech}' + lead if i == active else text
                                    for i, (_, _, text) in enumerate(line))
-                f.write(f'Dialogue: 0,{_stamp(a)},{_stamp(b)},Speech,,0,0,0,,{lead}{content}\n')
+                f.write(f'Dialogue: 0,{_stamp(a)},{_stamp(b)},Speech,,0,0,0,,{place}{lead}{content}\n')
             for i, (a,b,_) in enumerate(line):
                 next_a = (line[i+1][0] if i+1 < len(line) else
                           groups[gi+1][0][0] if gi+1 < len(groups) else limit)
@@ -173,7 +181,7 @@ def write_ass(path, words, duration, style=None, hook=None, sign=None):
                     emit(b, next_a, None)
 
 
-def write_ass_cues(path, cues, duration, style=None, hook=None, sign=None):
+def write_ass_cues(path, cues, duration, style=None, hook=None, sign=None, centre=()):
     """Captions from ready subtitle cues [(start, end, text)] (clip-relative,
     no per-word timing) in the same look; also used for a hook title alone."""
     style = style or resolve()
@@ -185,4 +193,5 @@ def write_ass_cues(path, cues, duration, style=None, hook=None, sign=None):
         for start, end, text in cues:
             a, b = max(0, round(start * 100)), min(round(duration * 100), round(end * 100))
             if a < b and text.strip():
-                f.write(f'Dialogue: 0,{_stamp(a)},{_stamp(b)},Speech,,0,0,0,,{lead}{_clean(text, style)}\n')
+                f.write(f'Dialogue: 0,{_stamp(a)},{_stamp(b)},Speech,,0,0,0,,'
+                        f'{_centred(a, b, centre)}{lead}{_clean(text, style)}\n')

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import yt_dlp
 
+import ai
 import twitch
 import whisper_engine
 from selection import select, split
@@ -79,9 +80,13 @@ def subtitle_candidates(info):
     return [c for c in result if not (c in seen or seen.add(c))]
 
 
-def analyze(source, count, length, lead, work, report, device='auto', mode='best', context=0):
+def analyze(source, count, length, lead, work, report, device='auto', mode='best', context=0,
+            ai_settings=None):
     """mode: 'best' finds the best moments, 'split' cuts the whole video into parts.
-    context: up to how many seconds of lead-up may be added before a moment."""
+    context: up to how many seconds of lead-up may be added before a moment.
+    ai_settings: ai.settings() to let the AI choose; when it cannot be used the
+    rules in selection.py do the work and the returned method says why."""
+    name = Path(source).stem
     remote = source.startswith(('https://', 'http://'))
     heat = []
     track = None
@@ -94,6 +99,7 @@ def analyze(source, count, length, lead, work, report, device='auto', mode='best
             raise ValueError('Это идущий сейчас эфир. Дождись конца стрима и вставь ссылку на его запись '
                              '(twitch.tv/videos/…).')
         total = float(info.get('duration') or 0)
+        name = info.get('title') or ''
         heat = info.get('heatmap') or []
         if mode == 'best' and not heat and twitch.vod_id(info):
             report('Читаю чат Twitch, чтобы найти самые бурные моменты…')
@@ -142,13 +148,29 @@ def analyze(source, count, length, lead, work, report, device='auto', mode='best
     if mode == 'split':
         clips = split(rows, total, length)
         method = 'нарезка на части по границам фраз' if rows else 'нарезка на равные части (речи нет)'
+        if ai_settings and rows:
+            try:
+                ai.name_parts(ai_settings, clips, name, report)
+                method += ', заголовки от ИИ'
+            except ai.AIError as exc:
+                method += f'. Заголовки без ИИ ({exc})'
         return clips, str(track), method
+    why = ''
+    if ai_settings and rows:
+        try:
+            low = min(max(10, length * .35), length * .65)
+            clips = ai.pick(ai_settings, rows, heat, total, count, low, length, name, report)
+            if clips:
+                return clips, str(track), 'ИИ · ' + ai.model(ai_settings)
+            why = 'ИИ не нашёл сильных моментов'
+        except ai.AIError as exc:
+            why = f'ИИ не сработал: {exc}'
     mode, clips = select(rows, heat, total, count, lead, min(length*.65, total), length, context)
     if remote and twitch.is_twitch(source) and mode == 'Повторные просмотры':
         mode = 'Активность чата Twitch'
     if not clips:
         raise ValueError('В записи не нашлось речи или пиков просмотров для подбора клипов.')
-    return clips, str(track), mode
+    return clips, str(track), mode + (f' ({why})' if why else '')
 
 
 def resolve_stream(source):

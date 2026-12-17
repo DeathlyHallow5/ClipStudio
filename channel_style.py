@@ -60,10 +60,11 @@ def caption_file(path, captions, cfg, data=None):
     duration = captions["duration"]
     sign = data.get("sign")
     if captions.get("words") is not None:
-        spoken_captions.write_ass(path, [tuple(w) for w in captions["words"]], duration, style, hook, sign)
+        spoken_captions.write_ass(path, [tuple(w) for w in captions["words"]], duration, style, hook, sign,
+                                  captions.get("centre"))
     else:
         spoken_captions.write_ass_cues(path, [tuple(c) for c in captions.get("cues") or []], duration,
-                                       style, hook, sign)
+                                       style, hook, sign, captions.get("centre"))
     return path
 
 

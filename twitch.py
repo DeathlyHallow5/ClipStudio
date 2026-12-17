@@ -41,7 +41,7 @@ def _sample(video, offset):
             with urllib.request.urlopen(request, timeout=20) as response:
                 data = json.load(response)
             break
-        except OSError:
+        except (OSError, ValueError):  # ValueError: a cut-off answer
             continue
     else:
         return None

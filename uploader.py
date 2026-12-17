@@ -38,7 +38,9 @@ SELECTORS = {
                        "private": 'tp-yt-paper-radio-button[name="PRIVATE"]'},
         "video_link": "ytcp-video-info a",
         "done": "#done-button",
-        "finished": "ytcp-video-share-dialog, ytcp-uploads-still-processing-dialog, ytcp-prechecks-warning-dialog",
+        "finished": "ytcp-video-share-dialog, ytcp-uploads-still-processing-dialog",
+        # Shown instead of publishing: the checks found something or are not done.
+        "warning": "ytcp-prechecks-warning-dialog",
         "close": "ytcp-video-share-dialog #close-button, ytcp-uploads-still-processing-dialog #close-button",
     },
     "tiktok": {
@@ -121,7 +123,7 @@ def _youtube(page, account, file, title, tags, publish, log):
     page.locator(s["file"]).first.set_input_files(str(file))
     log("Файл отправлен, заполняю название…")
     page.locator(s["title"]).first.wait_for(timeout=120000)
-    _type_into(page, s["title"], (title or Path(file).stem)[:100])
+    _type_into(page, s["title"], re.sub("[<>]", "", title or Path(file).stem)[:100])  # YouTube refuses < and >
     line = tag_line(account, tags)
     if line:
         _type_into(page, s["description"], line)
@@ -142,9 +144,15 @@ def _youtube(page, account, file, title, tags, publish, log):
         if done.get_attribute("aria-disabled") != "true":
             break
         page.wait_for_timeout(1000)
+    else:
+        raise RuntimeError("YouTube за 10 минут не принял файл, клип не опубликован.")
     done.click()
     log("Жду, пока YouTube примет видео…")
-    page.locator(s["finished"]).first.wait_for(timeout=30 * 60 * 1000)
+    shown = ", ".join(f"{part.strip()}:visible" for part in f'{s["finished"]}, {s["warning"]}'.split(","))
+    page.locator(shown).first.wait_for(timeout=30 * 60 * 1000)
+    if page.locator(s["warning"] + ":visible").count():
+        raise RuntimeError("YouTube показал предупреждение проверки (например, об авторских правах). Клип не "
+                           "опубликован, он лежит в черновиках YouTube Studio — посмотри его там.")
     return url
 
 
@@ -169,6 +177,8 @@ def _tiktok(page, account, file, title, tags, publish, log):
                 and post.get_attribute("aria-disabled") != "true":
             break
         page.wait_for_timeout(1000)
+    else:
+        raise RuntimeError("TikTok за 10 минут не принял файл, клип не опубликован.")
     post.click()
     page.wait_for_timeout(1500)
     confirm = page.locator(s["post_now"]).first

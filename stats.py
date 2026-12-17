@@ -106,7 +106,7 @@ def load():
     try:
         return json.loads(STATS_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"updated": "", "channels": {}, "history": {}}
+        return {"updated": "", "channels": {}, "seen": {}}
 
 
 def save(data):
@@ -129,10 +129,10 @@ def collect(accounts, queue_items, log=print, today=None):
             items = [i for i in queue_items if i["account"] == account["id"]]
             entry = {"videos": match(videos, items), "followers": followers, "error": "",
                      "read_at": datetime.now().isoformat(timespec="minutes")}
-            history = data["history"].setdefault(account["id"], {})
-            history[today] = sum(v["views"] for v in videos)
-            for old in sorted(history)[:-60]:  # keep two months
-                del history[old]
+            seen = data.setdefault("seen", {}).setdefault(account["id"], {})
+            seen[today] = {v["id"]: v["views"] for v in videos}
+            for old in sorted(seen)[:-2]:  # growth() compares the last two days
+                del seen[old]
         except Exception as exc:
             entry["error"] = str(exc).splitlines()[-1][:300]
             log(f"«{account['name']}»: статистика не прочиталась — {entry['error']}")
@@ -148,12 +148,21 @@ def _typical(videos):
 
 
 def growth(data, account_id):
-    """Views gained since the previous day that has a record, or None."""
-    history = data.get("history", {}).get(account_id, {})
-    days = sorted(history)
+    """Views gained since the previous day that has a record, or None.
+
+    Counted video by video: only the newest videos are read, so when a new one
+    pushes an old one out, the difference of the totals would go down."""
+    seen = data.get("seen", {}).get(account_id, {})
+    days = sorted(seen)
     if len(days) < 2:
         return None
-    return history[days[-1]] - history[days[-2]]
+    before, now = seen[days[-2]], seen[days[-1]]
+    # Newest first: an unknown video after the last known one is an old one that
+    # came back into the list (something was deleted), not a new one.
+    known = [i for i, video in enumerate(now) if video in before]
+    last = known[-1] if known else len(now)
+    return sum(max(0, views - before.get(video, 0)) for i, (video, views) in enumerate(now.items())
+               if video in before or i < last)
 
 
 def by_channel(data, accounts):

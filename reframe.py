@@ -23,26 +23,46 @@ plan() returns a list of (time in the clip, face centre as a share of the
 source width); clipper turns it into crop positions.
 """
 import statistics
+from pathlib import Path
+
+# YuNet face finder (MIT, models/LICENSE-yunet.txt). It finds small and turned
+# faces the older Haar cascades miss; those stay as a fallback.
+YUNET = str(Path(__file__).resolve().parent / "models" / "face_detection_yunet_2023mar.onnx")
 
 SAMPLE_FPS = 4
 QUICK_WIDTH, FINE_WIDTH = 480, 960
 MIN_SHOT = 2.0       # seconds the speaker framing is held at least inside a camera shot
 SWITCH_AFTER = 0.8   # the other person must clearly talk this long before we switch
 TRACK_DISTANCE = .1  # same person if the face moved less than this (share of width)
-WIDE_FACE = .05      # faces narrower than this share of the width = wide shot (show it whole);
-                     # measured: wide interview shot 4%, close-ups 10–15%, a podcast at a table 5–9%
+WIDE_FACE = .042     # faces narrower than this share of the width = wide shot (show it whole);
+                     # measured with YuNet: wide interview shots 2–4%, close-ups 9–13%
 CUT_JUMP = 20       # picture change (0–255) between neighbouring frames that means a camera cut
 
 
-def _faces(cv2, cascades, frame, width, min_share, neighbours, previous=None):
-    """Faces in a frame. previous: {width: grey frame of the previous sample},
-    used to measure how much each face area really changes ('motion')."""
-    frontal, alt, profile = cascades
-    h, w = frame.shape[:2]
-    gray = cv2.equalizeHist(cv2.cvtColor(cv2.resize(frame, (width, int(h * width / w))), cv2.COLOR_BGR2GRAY))
-    before = (previous or {}).get(width)
-    if previous is not None:
-        previous[width] = gray
+def face_finder(cv2, width, height):
+    """YuNet for pictures of this size, or None when it cannot be used. The
+    model is passed as bytes: OpenCV cannot open a path with Russian letters."""
+    try:
+        import numpy as np
+        data = np.frombuffer(Path(YUNET).read_bytes(), np.uint8)
+        return cv2.FaceDetectorYN.create("onnx", data, np.empty(0, np.uint8), (width, height), .7, .3, 50)
+    except Exception:
+        return None
+
+
+def _boxes(cv2, finder, small, gray, width, min_share, neighbours):
+    """Face rectangles (x, y, w, h) in the small picture."""
+    h = small.shape[0]
+    if not isinstance(finder, tuple):
+        found = finder.detect(small)[1]
+        boxes = []
+        for f in found if found is not None else []:
+            x, y = max(0, int(f[0])), max(0, int(f[1]))
+            fw, fh = min(width - x, int(f[2])), min(h - y, int(f[3]))
+            if fw >= width * min_share * .6 and fh > 4:  # its boxes are tighter than the cascades'
+                boxes.append((x, y, fw, fh))
+        return boxes
+    frontal, alt, profile = finder
     m = max(12, int(width * min_share))
     found = list(frontal.detectMultiScale(gray, 1.1, neighbours, minSize=(m, m)))
     if not found:
@@ -51,8 +71,20 @@ def _faces(cv2, cascades, frame, width, min_share, neighbours, previous=None):
         found = list(profile.detectMultiScale(gray, 1.1, neighbours, minSize=(m, m)))
         found += [(width - x - fw, y, fw, fh) for x, y, fw, fh in
                   profile.detectMultiScale(cv2.flip(gray, 1), 1.1, neighbours, minSize=(m, m))]
+    return found
+
+
+def _faces(cv2, finders, frame, width, min_share, neighbours, previous=None):
+    """Faces in a frame. previous: {width: grey frame of the previous sample},
+    used to measure how much each face area really changes ('motion')."""
+    h, w = frame.shape[:2]
+    small = cv2.resize(frame, (width, int(h * width / w)), interpolation=cv2.INTER_AREA)
+    gray = cv2.equalizeHist(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
+    before = (previous or {}).get(width)
+    if previous is not None:
+        previous[width] = gray
     result = []
-    for x, y, fw, fh in found:
+    for x, y, fw, fh in _boxes(cv2, finders[width], small, gray, width, min_share, neighbours):
         mouth = gray[y + int(fh * .62):y + fh, x + int(fw * .2):x + int(fw * .8)]
         face = {"cx": (x + fw / 2) / width, "size": fw / width,
                 "mouth": cv2.resize(mouth, (24, 12)).astype("float32") if mouth.size else None}
@@ -77,9 +109,12 @@ def _detect(media, start, duration):
         return None, None, []
     if start > 0:
         cap.set(cv2.CAP_PROP_POS_MSEC, start * 1000)
-    base = cv2.data.haarcascades
-    cascades = tuple(cv2.CascadeClassifier(base + name) for name in (
-        "haarcascade_frontalface_default.xml", "haarcascade_frontalface_alt2.xml", "haarcascade_profileface.xml"))
+    finders = {}
+    for size in (QUICK_WIDTH, FINE_WIDTH):
+        finders[size] = face_finder(cv2, size, int(height * size / width)) or tuple(
+            cv2.CascadeClassifier(cv2.data.haarcascades + name) for name in (
+                "haarcascade_frontalface_default.xml", "haarcascade_frontalface_alt2.xml",
+                "haarcascade_profileface.xml"))
     step = max(1, round(fps / SAMPLE_FPS))
     samples, cuts, previous, recent, grays = [], [], None, [], {}
     fine_misses = 0
@@ -105,9 +140,9 @@ def _detect(media, start, duration):
         if cuts and cuts[-1] == t:
             fine_misses = 0  # new camera shot: worth looking closely again
         if n % step == 0 or (cuts and cuts[-1] == t):  # always look right after a cut
-            faces = _faces(cv2, cascades, frame, QUICK_WIDTH, .05, 5, grays)
+            faces = _faces(cv2, finders, frame, QUICK_WIDTH, .05, 5, grays)
             if not faces and fine_misses < 2:  # small (wide shot) or turned faces: look closer
-                faces = _faces(cv2, cascades, frame, FINE_WIDTH, .02, 4, grays)
+                faces = _faces(cv2, finders, frame, FINE_WIDTH, .02, 4, grays)
                 fine_misses = 0 if faces else fine_misses + 1
             samples.append((t, faces))
     cap.release()
@@ -142,13 +177,13 @@ def _tracks(samples, min_share=.2):
     return [t["points"] for t in tracks if len(t["points"]) >= need]
 
 
-STILL_MOTION = .7    # face area changing less than this between samples = portrait, not a person
+STILL_MOTION = .5    # face area changing less than this between samples = portrait, not a person
 
 
 def _still_picture(points, samples):
     """A face whose area of the picture does not change at all is a portrait
     or poster in the background. Measured on the interview: a portrait
-    0.2–0.3, the stillest listening person 1.3+, a speaking one 7–22."""
+    0.2–0.3, the stillest listening person 0.75+, a speaking one 7–30."""
     cx = statistics.median(c for _, c, _ in points)
     motion = [f["motion"] for _, faces in samples for f in faces
               if "motion" in f and abs(f["cx"] - cx) < .02]
