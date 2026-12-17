@@ -1,68 +1,111 @@
-# ClipStudio для Windows
+# ClipStudio
 
-> **Статус: в разработке.** Монтаж клипов и субтитры по словам уже работают; загрузка по расписанию
-> и остальные функции ещё дорабатываются. *Work in progress: turns long videos into vertical
-> Shorts/TikTok clips (best moments, word-by-word subtitles, scheduled uploads).*
-Распакуй весь архив, открой папку ClipStudio2 и дважды нажми Start.cmd. Нужен Python 3.11, 3.12 или 3.13 x64 с Python Launcher (если установлено несколько, берётся самый старый из них). Если папка .venv скопирована с другого компьютера и не работает, Start.cmd пересоздаст её сам. При первом запуске скрипт создаёт локальное окружение и устанавливает зависимости. Если он установил FFmpeg через winget, закрой окно и снова запусти Start.cmd. Можно положить ffmpeg.exe и ffprobe.exe в папку приложения.
-Для PyCharm открой папку ClipStudio2 и выбери .venv/Scripts/python.exe после установки. Точка входа — app.py.
+**English** · [Русский](README.ru.md)
 
-## Монтаж
-1. Вставь ссылку или перетащи локальный файл в поле. Выбери количество клипов, максимальную длину и отступ перед пиком.
-2. Нажми «Анализировать видео». Программа читает доступные субтитры или распознаёт звук моделью Whisper base на CPU. Первое распознавание требует интернета для загрузки модели. Для локального видео можно положить рядом файл с тем же именем и расширением .vtt.
-3. График повторных просмотров определяет приоритет моментов, если он доступен. Иначе используется оценка по расшифровке. Окончание подбирается по границам реплик, пунктуации и паузам. Число фрагментов может быть меньше заданного, если в видео мало подходящих неперекрывающихся моментов.
-4. Выбери стиль отдельно в каждой строке. При желании включи субтитры и выбери изображение для трёхсекундной рекламной паузы. Баннер применяется ко всей текущей партии.
-5. Нажми «Сделать клипы». Выбранные фрагменты видео по ссылке запрашиваются во время экспорта. Доступность перемотки и фактический объём загрузки зависят от источника. Выход — MP4 1080×1920, 30 или 60 кадров/с, центральное кадрирование. Для рекламной паузы требуется звуковая дорожка.
-6. Готовые MP4 появятся в библиотеке. По умолчанию это %USERPROFILE%\Videos\ClipStudio. Ранее выбранная папка сохраняется. Кнопки «Открыть папку» и «Сохранить как…» находятся под списком.
+> **Status: work in progress.** Clip editing and word-by-word subtitles work; scheduled uploads and the
+> other features are still being polished.
 
-Для быстрой проверки выбери example.mp4, поставь 1 клип, включи субтитры и запусти анализ. Рядом лежит тестовая дорожка example.vtt.
+A Windows app that turns long videos — podcasts, interviews, streams — into vertical 1080×1920 clips for
+YouTube Shorts and TikTok, and posts them on a schedule to several channels.
 
-## Субтитры по словам
-Включи «Субтитры (авто)». При экспорте выбранных фрагментов Whisper medium слушает оригинальный звук. Фраза остаётся на экране, пока цветом выделяется произносимое слово. В распознанных русских матерных словах звёздочками скрывается половина букв с округлением вверх. Изменяется только текст.
-По умолчанию выбран русский язык. Для другого языка открой «Настройки → Язык речи → Автоопределение». Модель скачивается при первом экспорте и работает на CPU. Если важнее скорость или рядом с файлом лежит проверенная расшифровка, выбери «Настройки → Субтитры → Из дорожки VTT». В этом режиме время задаётся репликами дорожки.
+- **Finds the best moments itself.** From YouTube's most-replayed graph, Twitch chat activity or the speech —
+  or an AI model reads the transcript and picks complete stories, arguments and strong lines. Clips start and
+  end on phrase boundaries.
+- **Word-by-word subtitles.** Whisper on an NVIDIA GPU; the spoken word lights up, swear words are masked.
+  Five ready-made styles and a hook title at the start.
+- **The frame follows people.** A window on whoever is speaking, or "podcast" mode: two people stacked one
+  above the other with the subtitles on the seam between them.
+- **A farm of channels.** A project (say, one podcast) is a set of YouTube and TikTok channels, each with its
+  own schedule, look and title wording. Uploads go through a real browser window; the app never sees passwords.
+- **See what works.** Channel statistics by topic and project, reports and errors in Telegram, a list of paid
+  clipping campaigns.
 
-## Twitch
-Вставь ссылку на запись стрима (twitch.tv/videos/…) или на клип Twitch. В разделе «Лучшие моменты» программа читает повтор чата и ищет места, где зрители писали больше всего, особенно смех и реакции. Идущий в эфире стрим не обрабатывается — дождись записи.
+![The video timeline: analysis and the moments found](docs/timeline.gif)
 
-## Нарезка на части
-Раздел «Нарезка на части» режет всё видео подряд на части примерно одинаковой длины, разрезы ставятся в конце фраз. Подходит для подкастов и разговорных видео.
+![Editing: moments picked by the AI](docs/editing.png)
 
-## Заливка по расписанию
-Вкладка «Заливка»: добавь каналы YouTube и TikTok, нажми «Войти» и войди в аккаунт в открывшемся окне Edge (у каждого канала свой профиль, пароль программа не видит). Для канала задаётся число видео в день и время публикаций — они распределяются равномерно. Клипы ставятся в очередь из библиотеки или автоматически после рендера. Включи «Автозаливку»; при закрытии окна программа уходит в трей и продолжает работать. Кнопка «Тест без публикации» заполняет форму, но не публикует.
-Внимание: правила YouTube и TikTok запрещают такую автоматизацию, есть риск ограничений для канала. Если сайт поменяет страницу загрузки, шаги правятся в uploader.py (SELECTORS); при ошибке снимок страницы сохраняется в %LOCALAPPDATA%\ClipStudio\upload-logs.
+## Screenshots
 
-## Контекст перед моментом
-В разделе «Лучшие моменты» программа проверяет реплики перед найденным моментом. Если там вопрос, на который момент отвечает, начало той же истории или момент начинается с «А он…», «И вот…», эти реплики добавляются в начало клипа (не больше, чем задано в «Контекст до, с»; 0 — выключено). Пауза дольше 3 секунд считается сменой темы, и контекст за неё не берётся. В таблице колонка «Контекст» показывает, сколько секунд добавлено; наведи мышь, чтобы увидеть эти реплики, сними галочку, чтобы клип начинался без них.
+| | |
+|---|---|
+| ![Library](docs/library.png) Library of finished clips | ![Uploads](docs/upload.png) Channels, projects and schedules |
+| ![Statistics](docs/stats.png) Channel and topic statistics | ![Campaigns](docs/campaigns.png) Paid clipping campaigns |
+| ![AI](docs/settings-ai.png) AI settings | ![Light theme](docs/light.png) Light theme |
 
-## Проекты и расписание каналов
-Проект — например, один подкаст. Во вкладке «Заливка» → «Проекты» выбери, какие каналы в него входят; при создании можно сразу разнести каналы по времени (сдвиг 20 мин: первый канал выходит в 12:00, второй в 12:20, третий в 12:40). Каждый канал выкладывает по своему расписанию: «Одно видео каждые 2 ч» в активные часы (одинаковые начало и конец = круглосуточно) или «N видео в день». На вкладке «Монтаж» в поле «Потом залить» выбери проект — готовые клипы сами встанут в очередь на все его каналы.
+![Five subtitle and title styles](docs/styles.png)
 
-## Кадр, заголовок, субтитры, хештеги
-- «Кадр: Следить за говорящим» — вертикальный кадр переключается на того, кто говорит (по лицам и движению губ), не чаще раза в 2 секунды. Лиц не видно — берётся центр.
-- «Кадр: Подкаст» — когда в кадре двое собеседников, они показываются друг над другом, а субтитры встают на шов между ними; один человек — на весь экран; общий план или трое и больше — картинка целиком на размытом фоне. Лица ищет нейросеть YuNet (файл в папке `models`, работает на процессоре), она же теперь находит лица и для «Следить за говорящим» — мелкие и повёрнутые лучше прежних каскадов.
-- «Заголовок в начале» — крупный текст сверху в первые секунды. Текст — название фрагмента: двойной щелчок по нему в таблице, чтобы исправить. Оно же уходит в название при заливке.
-- Стиль, положение и размер субтитров, вид и длительность заголовка — «Настройки → Оформление клипа», там же пример.
-- Хештеги: по теме клипа (существительные и имена, сказанные хотя бы дважды) + хештеги проекта + хештеги канала. В очереди их можно поправить двойным щелчком.
-- Кадр «Следить за говорящим» понимает монтаж: смена камеры находится с точностью до кадра, и кадр переключается ровно на склейке. Крупный план — окно на лице; общий план (лица меньше ~4% ширины) и кадры без людей — картинка целиком на размытом фоне; портреты и плакаты на стене не принимаются за людей. «За говорящим, всегда крупно» — то же, но без показа кадра целиком.
+<sub>The interface is in Russian. Screenshots use demo data: the channels, statistics and clips are made up
+and the clips show an abstract background. The campaign list is real, from the public Content Rewards page.</sub>
 
-## Своё оформление каналов
-У каждого канала может быть своё оформление: стиль, положение и размер субтитров, цвет заголовка, цветокоррекция и подпись в углу (@ник). Задаётся в настройках канала («Изменить…»). Кнопка-галочка в проекте «Дать каналам проекта разное оформление» сразу раздаёт каналам 5 разных готовых наборов. Пока такой канал есть, рендер сохраняет чистую копию клипа (без субтитров) в папке `.clean`, а перед заливкой на канал из неё делается его версия (10–20 с) и кладётся в `.variants`. Клипы, сделанные до включения, заливаются как есть.
+## Install
 
-## Статистика
-Вкладка «Статистика»: просмотры каналов, прирост за сутки, «обычные» просмотры на видео (медиана), темы (хештеги) и проекты, которые набирают больше или меньше обычного для своего канала. Данные берутся с открытых страниц каналов (yt-dlp, без входа) — укажи у канала поле «Канал» (@ник или ссылку). Обновляется раз в день во время отчёта или кнопкой.
+You need Windows 10 or 11 and Python 3.11, 3.12 or 3.13 x64 with the Python Launcher (if several are
+installed, the oldest one is used).
 
-## Уведомления в Telegram
-Настройки → «Уведомления в Telegram»: создай бота у @BotFather, вставь токен, напиши боту сообщение и нажми «Найти чат». Приходят: залитые клипы, ошибки, «нужно войти в аккаунт», готовые клипы и ежедневный отчёт по каналам.
+```powershell
+git clone https://github.com/DeathlyHallow5/ClipStudio
+cd ClipStudio
+.\Start.cmd
+```
 
-## ИИ: выбор моментов и заголовки
-Настройки → «Искусственный интеллект». Сервисы: NVIDIA (ключ бесплатно на build.nvidia.com → «Получить ключ»), Google Gemini, Groq, OpenRouter, любой другой с форматом OpenAI или Ollama на своём компьютере (без ключа, ничего не уходит в интернет). Вставь ключ, нажми «Найти модели» (подходящие для текста — первыми), выбери модель и «Проверить». Ключ хранится только в настройках на этом компьютере.
-На вкладке «Монтаж» включи «ИИ выбирает моменты и пишет заголовки» и, если хочешь, напиши, что искать («истории про деньги»). Модель читает расшифровку кусками по 15 минут (с отметками мест, которые чаще пересматривали или где ожил чат) и выбирает законченные истории, споры и сильные фразы. Начало и конец программа сама сдвигает на границы фраз, длина и перекрытия проверяются. В таблице вместо «Контекста» — «Оценка ИИ» (наведи — почему момент хорош). Для каждого клипа ИИ пишет 3 заголовка: каналы проекта получат разные. Если исправить название вручную, оно одно на все каналы. В «Нарезке на части» ИИ только придумывает заголовки. Не ответил сервис — моменты находятся обычным способом, в строке состояния написано почему.
-Облачному сервису уходят текст расшифровки и название видео.
+Or download the archive, unpack it and double-click `Start.cmd`. The first run creates `.venv` and installs
+the dependencies; with an NVIDIA graphics card it also installs the CUDA libraries for Whisper (about
+1.5 GB). If it installed FFmpeg through winget, close the window and run `Start.cmd` again. You can also put
+`ffmpeg.exe` and `ffprobe.exe` next to the app.
 
-## Кампании
-Вкладка «Кампании» — открытые кампании Content Rewards, где бренды и авторы платят за просмотры нарезок (ставка за 1000 просмотров, остаток бюджета, площадки, нужна ли заявка). Двойной щелчок открывает кампанию на их сайте; вступление и выплаты — там. Перед работой прочитай правила кампании: нужные исходники, пометки о рекламе, страны аудитории.
+For a quick check pick `example.mp4`, set 1 clip, turn on subtitles and run the analysis; `example.vtt` is
+its test subtitle track.
 
-## Что заимствовано
-Выбор моментов ИИ, разделённый экран для подкастов, поиск лиц YuNet и чтение списка кампаний сделаны по мотивам открытого проекта PeakCut (лицензия MIT). Подробности и тексты лицензий — в THIRD_PARTY.md и models/LICENSE-yunet.txt.
+## How it works
 
-## Оформление
-Тёмная тема — почти чёрный фон и один яркий акцент; есть светлая (кремовая) и «Неон» (Настройки → Тема). Заголовки страниц набраны Bahnschrift (есть в Windows 10/11) и при открытии страницы раскрываются из узких букв в широкие. Подсветка в боковом меню переезжает к выбранному пункту. Наверху «Монтажа» — дорожка видео: во время анализа и рендера по ней идёт сканер, найденные моменты подсвечиваются на своих местах с номерами, под курсором столбики приподнимаются. Если в Windows выключено «Показывать анимацию», всё показывается сразу без движения. Анимация не работает, пока окно свёрнуто или в трее.
+1. **Source.** Paste a link (YouTube, a Twitch VOD or clip) or drop an MP4 / MKV / MOV file.
+2. **Moments.** The app takes the video's subtitles or transcribes it with Whisper, then picks moments by the
+   replay graph, the Twitch chat or the transcript — or lets the AI choose. Lead-up lines a moment depends on
+   ("And then he…", the question it answers) can be added in front. "Cut into parts" splits the whole video
+   into equal parts at phrase ends instead.
+3. **Clips.** Only the needed pieces of a linked video are downloaded. Output is MP4 1080×1920 at 30 or
+   60 fps with speaker-following or podcast framing, subtitles, a hook title, hashtags and an optional ad
+   banner. If one clip fails, the others are still made.
+4. **Uploads.** Finished clips go to the queue of every channel in the chosen project and are posted on each
+   channel's schedule, in its own look and with its own title.
+
+## AI
+
+Settings → «Искусственный интеллект». Services: NVIDIA (free key at build.nvidia.com), Google Gemini, Groq,
+OpenRouter, any other OpenAI-compatible address, or Ollama on your own computer (no key, nothing leaves the
+machine). The key is stored only in the local settings. The model reads the transcript in 15-minute windows,
+marked where viewers replayed or the chat came alive; the app snaps every clip to phrase boundaries and checks
+length and overlaps, and writes 3 titles per clip so the channels of a project get different ones. If the
+service fails, the moments are found the usual way. With a cloud service the transcript text and the video
+title are sent to it.
+
+## Uploads
+
+Each channel has its own browser profile: press «Войти» and sign in yourself in the Edge window. Schedules
+are "one video every N hours" within active hours or "N videos a day", with an offset so the channels of a
+project don't post at the same minute. The app keeps working from the tray.
+
+> YouTube's and TikTok's terms forbid this kind of automation, so a channel may be restricted. If a site
+> changes its upload page, the steps are in `uploader.py` (`SELECTORS`); on an error a screenshot of the
+> page is saved to `%LOCALAPPDATA%\ClipStudio\upload-logs`.
+
+## Inside
+
+| File | What it does |
+|---|---|
+| `app.py` | the window and all its pages |
+| `downloader.py`, `selection.py`, `twitch.py` | fetching pieces of a video, picking moments, Twitch chat |
+| `ai.py` | moment picking and titles through an AI service |
+| `whisper_engine.py`, `spoken_captions.py`, `subtitles.py` | speech recognition and subtitles |
+| `reframe.py`, `splitscreen.py`, `clipper.py` | speaker framing, podcast split screen, ffmpeg rendering |
+| `uploader.py`, `publish_queue.py`, `channel_style.py` | browser uploads, the queue, per-channel looks |
+| `stats.py`, `notify.py`, `campaigns.py` | statistics, Telegram, clipping campaigns |
+| `themes.py`, `motion.py` | themes and interface animation |
+
+The Russian README has the full guide to every option.
+
+## Credits
+
+AI moment picking, the podcast split screen, YuNet face detection and the campaign list are based on the open
+project [PeakCut](https://github.com/haziqahmedqasmi/PeakCut) (MIT). Details and licence texts are in
+[THIRD_PARTY.md](THIRD_PARTY.md) and `models/LICENSE-yunet.txt`.
