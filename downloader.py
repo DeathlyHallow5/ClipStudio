@@ -80,6 +80,12 @@ def subtitle_candidates(info):
     return [c for c in result if not (c in seen or seen.add(c))]
 
 
+def _mark_total(clips, total):
+    """The video's length goes with the clips: the editing timeline draws them in place."""
+    for clip in clips:
+        clip["total"] = total
+
+
 def analyze(source, count, length, lead, work, report, device='auto', mode='best', context=0,
             ai_settings=None):
     """mode: 'best' finds the best moments, 'split' cuts the whole video into parts.
@@ -154,6 +160,7 @@ def analyze(source, count, length, lead, work, report, device='auto', mode='best
                 method += ', заголовки от ИИ'
             except ai.AIError as exc:
                 method += f'. Заголовки без ИИ ({exc})'
+        _mark_total(clips, total)
         return clips, str(track), method
     why = ''
     if ai_settings and rows:
@@ -161,6 +168,7 @@ def analyze(source, count, length, lead, work, report, device='auto', mode='best
             low = min(max(10, length * .35), length * .65)
             clips = ai.pick(ai_settings, rows, heat, total, count, low, length, name, report)
             if clips:
+                _mark_total(clips, total)
                 return clips, str(track), 'ИИ · ' + ai.model(ai_settings)
             why = 'ИИ не нашёл сильных моментов'
         except ai.AIError as exc:
@@ -170,6 +178,7 @@ def analyze(source, count, length, lead, work, report, device='auto', mode='best
         mode = 'Активность чата Twitch'
     if not clips:
         raise ValueError('В записи не нашлось речи или пиков просмотров для подбора клипов.')
+    _mark_total(clips, total)
     return clips, str(track), mode + (f' ({why})' if why else '')
 
 

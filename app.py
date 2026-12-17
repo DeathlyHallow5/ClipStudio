@@ -31,6 +31,7 @@ import whisper_engine
 import publish_queue
 import uploader
 import hashtags
+import motion
 import reframe
 import splitscreen
 import channel_style
@@ -366,14 +367,19 @@ def card(title=None, hint=None):
 
 
 def page(title, subtitle):
-    """Scrollable page with a header; returns (widget, layout for content)."""
+    """Scrollable page with a header; returns (widget, layout for content).
+    The big title unfolds each time the page is opened (Main._go)."""
     inner = QWidget()
     lay = QVBoxLayout(inner)
-    lay.setContentsMargins(28, 24, 28, 24)
+    lay.setContentsMargins(36, 26, 36, 28)
     lay.setSpacing(14)
-    lay.addWidget(label(title, "pageTitle"))
+    number = list(PAGES.values()).index(title) + 1 if title in PAGES.values() else 0
+    lay.addWidget(label(f"{number:02d} / {len(PAGES):02d}" if number else "", "kicker"))
+    headline = motion.Headline(title, 52)
+    headline.setObjectName("pageTitle")
+    lay.addWidget(headline)
     lay.addWidget(label(subtitle, "pageSubtitle", wrap=True))
-    lay.addSpacing(4)
+    lay.addSpacing(6)
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
     scroll.setFrameShape(QFrame.NoFrame)
@@ -397,7 +403,7 @@ def glyph_icon(char, normal, active, size=20):
     return icon
 
 
-def app_icon(accent):
+def app_icon(accent, ink="#ffffff"):
     pix = QPixmap(64, 64)
     pix.fill(Qt.transparent)
     p = QPainter(pix)
@@ -405,7 +411,7 @@ def app_icon(accent):
     p.setBrush(QColor(accent))
     p.setPen(Qt.NoPen)
     p.drawRoundedRect(QRectF(4, 4, 56, 56), 14, 14)
-    p.setBrush(QColor("white"))
+    p.setBrush(QColor(ink))
     p.drawPolygon(QPolygonF([QPointF(26, 19), QPointF(26, 45), QPointF(46, 32)]))
     p.end()
     return QIcon(pix)
@@ -745,6 +751,8 @@ class Main(QMainWindow):
         lay.setSpacing(2)
         self.brand = label("", "brand")
         lay.addWidget(self.brand)
+        lay.addWidget(label("long video → shorts", "brandNote"))
+        self.nav_marker = motion.NavMarker(side)
         self.nav = QButtonGroup(self)
         self.nav_buttons = []
         for i, (key, text) in enumerate(PAGES.items()):
@@ -765,14 +773,42 @@ class Main(QMainWindow):
 
     def _go(self, key):
         index = list(PAGES).index(key)
+        changed = self.pages.currentIndex() != index or not getattr(self, "_shown_page", False)
         self.pages.setCurrentIndex(index)
         self.nav_buttons[index].setChecked(True)
+        self._place_marker(animate=True)
+        if changed and self.isVisible():
+            self._shown_page = True
+            current = self.pages.currentWidget()
+            motion.fade_in(current)
+            title = current.findChild(motion.Headline)
+            if title:
+                title.play()
         if key == "library":
             self._refresh_library()
         elif key == "stats":
             self._refresh_stats()
         elif key == "campaigns" and self._campaigns is None:
             self._load_campaigns()
+
+    def _place_marker(self, animate=False):
+        button = self.nav.checkedButton()
+        if button and button.isVisible():
+            self.nav_marker.moveTo(button.geometry().adjusted(10, 1, -10, -1), animate)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self._first_show)
+
+    def _first_show(self):
+        self._place_marker()
+        if not getattr(self, "_shown_page", False):
+            self._shown_page = False
+            self._go(list(PAGES)[self.pages.currentIndex()])
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place_marker()
 
     def _run_task(self, job, done, fail):
         """Run a job in the background; the results come back to the window."""
@@ -785,6 +821,14 @@ class Main(QMainWindow):
 
     def _page_edit(self):
         w, root = page("Монтаж", "Вертикальные клипы 1080×1920 из YouTube, Twitch или видео с компьютера.")
+        hero = QFrame()
+        hero.setObjectName("hero")
+        hero_lay = QVBoxLayout(hero)
+        hero_lay.setContentsMargins(22, 16, 22, 14)
+        self.timeline = motion.Timeline()
+        self.timeline.idle("Дорожка видео · вставь ссылку или файл")
+        hero_lay.addWidget(self.timeline)
+        root.addWidget(hero)
         seg_row = QHBoxLayout()
         seg_row.setSpacing(0)
         self.mode_group = QButtonGroup(self)
@@ -1629,9 +1673,13 @@ class Main(QMainWindow):
         p = themes.palette(name)
         self.setStyleSheet(themes.stylesheet(name))
         self.brand.setText(f'Clip<span style="color:{p["accent"]}">Studio</span>')
+        for headline in self.findChildren(motion.Headline):
+            headline.setColour(p["text"])
+        self.nav_marker.setColours(p["surface2"], p["accent"])
+        self.timeline.setColours(bar=p["bar"], lit=p["lit"], text=p["text"], muted=p["muted"], ground=p["surface"])
         for b in self.nav_buttons:
             b.setIcon(glyph_icon(b.property("glyph"), p["muted"], p["accent"]))
-        icon = app_icon(p["accent"])
+        icon = app_icon(p["accent"], p["accent_text"])
         self.setWindowIcon(icon)
         QApplication.instance().setWindowIcon(icon)
         self.tray.setIcon(icon)
@@ -1737,6 +1785,7 @@ class Main(QMainWindow):
         self.worker.fail.connect(self._on_fail)
         self._lock_source(True)
         self._show_progress(busy=True)
+        self.timeline.busy("Анализ видео")
         self.worker.start()
 
     def _show_progress(self, busy=False):
@@ -1797,6 +1846,7 @@ class Main(QMainWindow):
             combo.addItems(list(clipper.TEMPLATES.keys()))
             self.table.setCellWidget(i, 4, combo)
         self.result_hint.setVisible(not peaks)
+        self._show_moments(peaks, f"Найдено: {len(peaks)} · {mode}")
         self._lock_source(False)
         self.progress_bar.hide()
         self.btn_analyze.setEnabled(True)
@@ -1823,6 +1873,7 @@ class Main(QMainWindow):
         self.progress_bar.hide()
         self.btn_analyze.setEnabled(True)
         self.statusBar().showMessage("Ошибка")
+        self.timeline.idle("Ошибка · подробности в окне")
         QMessageBox.critical(self, "Ошибка", msg)
 
     def _render(self):
@@ -1869,9 +1920,15 @@ class Main(QMainWindow):
         self.worker.fail.connect(self._on_fail)
         self._lock_source(True)
         self._show_progress()
+        self.timeline.busy(f"Рендер · клипов: {len(jobs)}")
         self.worker.start()
 
+    def _show_moments(self, clips, text):
+        total = max((c.get("total") or 0 for c in clips), default=0)
+        self.timeline.moments([(c["start"], c["end"]) for c in clips], total, text)
+
     def _on_rendered(self, made, problems=()):
+        self._show_moments(self._clips, f"Готово: клипов {len(made)}" + (f", не вышло {len(problems)}" if problems else ""))
         self._lock_source(False)
         self.progress_bar.hide()
         self.btn_analyze.setEnabled(True)
