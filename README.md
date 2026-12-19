@@ -109,3 +109,10 @@ The Russian README has the full guide to every option.
 AI moment picking, the podcast split screen, YuNet face detection and the campaign list are based on the open
 project [PeakCut](https://github.com/haziqahmedqasmi/PeakCut) (MIT). Details and licence texts are in
 [THIRD_PARTY.md](THIRD_PARTY.md) and `models/LICENSE-yunet.txt`.
+
+## License
+
+Copyright (C) 2026 DeathlyHallow5. Licensed under [GPL-3.0-or-later](LICENSE): you may use, change and share
+ClipStudio, but copies and modified versions you distribute must keep the copyright notice, stay under the same
+licence and come with their source code. The third-party parts listed in [THIRD_PARTY.md](THIRD_PARTY.md) keep
+their own MIT licences.
